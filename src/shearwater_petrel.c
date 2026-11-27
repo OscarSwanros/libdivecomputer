@@ -274,6 +274,7 @@ shearwater_petrel_device_foreach (dc_device_t *abstract, dc_dive_callback_t call
 			if (header == 0x5A23) {
 				// this is a deleted dive; keep looking
 				offset += RECORD_SIZE;
+				count++;
 				deleted++;
 				continue;
 			}
@@ -290,13 +291,10 @@ shearwater_petrel_device_foreach (dc_device_t *abstract, dc_dive_callback_t call
 
 		// Update the progress state.
 		current += 1;
-		maximum -= RECORD_COUNT - count - deleted;
+		maximum -= RECORD_COUNT - count + deleted;
 
-		// Append the manifest records to the main buffer. The processed
-		// range includes the deleted records, which are skipped again when
-		// the dives are downloaded. Appending only count records would
-		// drop the last valid records of a page containing deleted ones.
-		if (!dc_buffer_append (manifests, data, offset)) {
+		// Append the manifest records to the main buffer.
+		if (!dc_buffer_append (manifests, data, count * RECORD_SIZE)) {
 			ERROR (abstract->context, "Insufficient buffer space available.");
 			dc_buffer_free (buffer);
 			dc_buffer_free (manifests);
@@ -304,7 +302,7 @@ shearwater_petrel_device_foreach (dc_device_t *abstract, dc_dive_callback_t call
 		}
 
 		// Stop downloading manifest if there are no more records.
-		if (count + deleted != RECORD_COUNT)
+		if (count != RECORD_COUNT)
 			break;
 	}
 
