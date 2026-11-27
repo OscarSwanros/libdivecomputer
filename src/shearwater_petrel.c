@@ -42,6 +42,10 @@
 typedef struct shearwater_petrel_device_t {
 	shearwater_common_device_t base;
 	unsigned char fingerprint[4];
+	dc_buffer_t *manifests;
+	dc_event_devinfo_t devinfo;
+	unsigned int base_addr;
+	int manifest_cached;
 } shearwater_petrel_device_t;
 
 static dc_status_t shearwater_petrel_device_set_fingerprint (dc_device_t *abstract, const unsigned char data[], unsigned int size);
@@ -95,6 +99,10 @@ shearwater_petrel_device_open (dc_device_t **out, dc_context_t *context, dc_iost
 
 	// Set the default values.
 	memset (device->fingerprint, 0, sizeof (device->fingerprint));
+	device->manifests = NULL;
+	memset (&device->devinfo, 0, sizeof (device->devinfo));
+	device->base_addr = 0;
+	device->manifest_cached = 0;
 
 	// Setup the device.
 	status = shearwater_common_setup (&device->base, context, iostream, model);
@@ -116,6 +124,7 @@ static dc_status_t
 shearwater_petrel_device_close (dc_device_t *abstract)
 {
 	dc_status_t status = DC_STATUS_SUCCESS;
+	shearwater_petrel_device_t *petrel = (shearwater_petrel_device_t *) abstract;
 	shearwater_common_device_t *device = (shearwater_common_device_t *) abstract;
 	dc_status_t rc = DC_STATUS_SUCCESS;
 
@@ -125,6 +134,10 @@ shearwater_petrel_device_close (dc_device_t *abstract)
 	if (rc != DC_STATUS_SUCCESS) {
 		dc_status_set_error(&status, rc);
 	}
+
+	dc_buffer_free (petrel->manifests);
+	petrel->manifests = NULL;
+	petrel->manifest_cached = 0;
 
 	return status;
 }
@@ -148,10 +161,130 @@ shearwater_petrel_device_set_fingerprint (dc_device_t *abstract, const unsigned 
 
 
 static dc_status_t
+shearwater_petrel_foreach_cached (dc_device_t *abstract, dc_dive_callback_t callback, void *userdata)
+{
+	shearwater_petrel_device_t *device = (shearwater_petrel_device_t *) abstract;
+	dc_status_t rc = DC_STATUS_SUCCESS;
+
+	if (device_is_cancelled (abstract))
+		return DC_STATUS_CANCELLED;
+
+	// Re-emit the cached device info event.
+	device_event_emit (abstract, DC_EVENT_DEVINFO, &device->devinfo);
+
+	unsigned char *data = dc_buffer_get_data (device->manifests);
+	unsigned int size = dc_buffer_get_size (device->manifests);
+	unsigned int capacity = size / RECORD_SIZE;
+	unsigned int *selected = NULL;
+	unsigned int selected_count = 0;
+
+	if (capacity > 0) {
+		selected = (unsigned int *) malloc (capacity * sizeof (*selected));
+		if (selected == NULL) {
+			ERROR (abstract->context, "Insufficient buffer space available.");
+			return DC_STATUS_NOMEMORY;
+		}
+	}
+
+	unsigned int offset = 0;
+	while (offset + RECORD_SIZE <= size) {
+		unsigned int header = array_uint16_be (data + offset);
+		if (header == 0x5A23) {
+			offset += RECORD_SIZE;
+			continue;
+		}
+		if (header != 0xA5C4)
+			break;
+
+		if (memcmp (data + offset + 4, device->fingerprint, sizeof (device->fingerprint)) == 0)
+			break;
+
+		if (abstract->dive_filter) {
+			dc_dive_entry_t entry;
+			memset (&entry, 0, sizeof (entry));
+			entry.fingerprint = data + offset + 4;
+			entry.fsize = sizeof (device->fingerprint);
+			entry.fields = 0;
+			if (!abstract->dive_filter (&entry, abstract->dive_filter_userdata)) {
+				offset += RECORD_SIZE;
+				continue;
+			}
+		}
+
+		selected[selected_count++] = offset;
+		offset += RECORD_SIZE;
+	}
+
+	dc_event_progress_t progress = EVENT_PROGRESS_INITIALIZER;
+	if (selected_count == 0) {
+		free (selected);
+		progress.current = NSTEPS;
+		progress.maximum = NSTEPS;
+		device_event_emit (abstract, DC_EVENT_PROGRESS, &progress);
+		return DC_STATUS_SUCCESS;
+	}
+
+	dc_buffer_t *buffer = dc_buffer_new (MANIFEST_SIZE);
+	if (buffer == NULL) {
+		ERROR (abstract->context, "Insufficient buffer space available.");
+		free (selected);
+		return DC_STATUS_NOMEMORY;
+	}
+
+	unsigned int current = 0;
+	unsigned int maximum = selected_count;
+	progress.current = 0;
+	progress.maximum = NSTEPS * maximum;
+	device_event_emit (abstract, DC_EVENT_PROGRESS, &progress);
+
+	for (unsigned int i = 0; i < selected_count; ++i) {
+		if (device_is_cancelled (abstract)) {
+			rc = DC_STATUS_CANCELLED;
+			break;
+		}
+
+		unsigned int address = array_uint32_be (data + selected[i] + 20);
+
+		progress.current = NSTEPS * current;
+		progress.maximum = NSTEPS * maximum;
+		rc = shearwater_common_download (&device->base, buffer, device->base_addr + address, DIVE_SIZE, 1, &progress);
+		if (rc != DC_STATUS_SUCCESS) {
+			ERROR (abstract->context, "Failed to download the dive.");
+			dc_buffer_free (buffer);
+			free (selected);
+			return rc;
+		}
+
+		current += 1;
+
+		unsigned char *buf = dc_buffer_get_data (buffer);
+		unsigned int len = dc_buffer_get_size (buffer);
+		if (callback && !callback (buf, len, buf + 12, sizeof (device->fingerprint), userdata))
+			break;
+	}
+
+	if (rc == DC_STATUS_SUCCESS) {
+		progress.current = NSTEPS * current;
+		progress.maximum = NSTEPS * maximum;
+		device_event_emit (abstract, DC_EVENT_PROGRESS, &progress);
+	}
+
+	dc_buffer_free (buffer);
+	free (selected);
+
+	return rc;
+}
+
+
+static dc_status_t
 shearwater_petrel_device_foreach (dc_device_t *abstract, dc_dive_callback_t callback, void *userdata)
 {
 	shearwater_petrel_device_t *device = (shearwater_petrel_device_t *) abstract;
 	dc_status_t rc = DC_STATUS_SUCCESS;
+
+	if (device->manifest_cached) {
+		return shearwater_petrel_foreach_cached (abstract, callback, userdata);
+	}
 
 	// Enable progress notifications.
 	unsigned int current = 0, maximum = 0;
@@ -241,6 +374,7 @@ shearwater_petrel_device_foreach (dc_device_t *abstract, dc_dive_callback_t call
 	}
 
 	// Read the manifest pages
+	int matched_fingerprint = 0;
 	while (1) {
 		// Update the progress state.
 		// Assume the worst case scenario of a full manifest, and adjust the
@@ -282,8 +416,10 @@ shearwater_petrel_device_foreach (dc_device_t *abstract, dc_dive_callback_t call
 				break;
 
 			// Check the fingerprint data.
-			if (memcmp (data + offset + 4, device->fingerprint, sizeof (device->fingerprint)) == 0)
+			if (memcmp (data + offset + 4, device->fingerprint, sizeof (device->fingerprint)) == 0) {
+				matched_fingerprint = 1;
 				break;
+			}
 
 			offset += RECORD_SIZE;
 			count++;
@@ -304,6 +440,16 @@ shearwater_petrel_device_foreach (dc_device_t *abstract, dc_dive_callback_t call
 		// Stop downloading manifest if there are no more records.
 		if (count != RECORD_COUNT)
 			break;
+	}
+
+	// Cache the complete manifest on the device handle so a subsequent
+	// traversal on the same connection (such as downloading selected dives
+	// after listing) does not re-read the computer's stateful manifest pages.
+	if (!matched_fingerprint) {
+		device->manifests = manifests;
+		device->devinfo = devinfo;
+		device->base_addr = base_addr;
+		device->manifest_cached = 1;
 	}
 
 	// Update and emit a progress event.
@@ -351,7 +497,9 @@ shearwater_petrel_device_foreach (dc_device_t *abstract, dc_dive_callback_t call
 		if (rc != DC_STATUS_SUCCESS) {
 			ERROR (abstract->context, "Failed to download the dive.");
 			dc_buffer_free (buffer);
-			dc_buffer_free (manifests);
+			if (manifests != device->manifests) {
+				dc_buffer_free (manifests);
+			}
 			return rc;
 		}
 
@@ -371,7 +519,9 @@ shearwater_petrel_device_foreach (dc_device_t *abstract, dc_dive_callback_t call
 	progress.maximum = NSTEPS * maximum;
 	device_event_emit (abstract, DC_EVENT_PROGRESS, &progress);
 
-	dc_buffer_free (manifests);
+	if (manifests != device->manifests) {
+		dc_buffer_free (manifests);
+	}
 	dc_buffer_free (buffer);
 
 	return rc;
