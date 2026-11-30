@@ -77,6 +77,21 @@ str2num (unsigned char data[], unsigned int size, unsigned int offset)
 }
 
 
+static void
+shearwater_petrel_fill_dive_entry (dc_dive_entry_t *entry, const unsigned char *record, unsigned int fsize)
+{
+	memset (entry, 0, sizeof (*entry));
+	entry->fingerprint = record + 4;
+	entry->fsize = fsize;
+
+	unsigned int ticks = array_uint32_be (record + 4);
+	if (dc_datetime_gmtime (&entry->datetime, ticks)) {
+		entry->datetime.timezone = DC_TIMEZONE_NONE;
+		entry->fields = DC_DIVE_ENTRY_DATETIME;
+	}
+}
+
+
 dc_status_t
 shearwater_petrel_device_open (dc_device_t **out, dc_context_t *context, dc_iostream_t *iostream, unsigned int model)
 {
@@ -325,13 +340,11 @@ shearwater_petrel_device_foreach (dc_device_t *abstract, dc_dive_callback_t call
 
 		// Let the application select the dive before downloading it. The
 		// manifest record carries the same four bytes that the fingerprint
-		// cursor compares, and that the dive callback reports.
+		// cursor compares, the dive callback reports, and the parser reads
+		// as the dive's wall-clock start time.
 		if (abstract->dive_filter) {
 			dc_dive_entry_t entry;
-			memset (&entry, 0, sizeof (entry));
-			entry.fingerprint = data + offset + 4;
-			entry.fsize = sizeof (device->fingerprint);
-			entry.fields = 0;
+			shearwater_petrel_fill_dive_entry (&entry, data + offset, sizeof (device->fingerprint));
 			if (!abstract->dive_filter (&entry, abstract->dive_filter_userdata)) {
 				// Skip the dive without any device I/O, and remove its
 				// step from the progress maximum.
