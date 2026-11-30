@@ -216,10 +216,7 @@ shearwater_petrel_foreach_cached (dc_device_t *abstract, dc_dive_callback_t call
 
 		if (abstract->dive_filter) {
 			dc_dive_entry_t entry;
-			memset (&entry, 0, sizeof (entry));
-			entry.fingerprint = data + offset + 4;
-			entry.fsize = sizeof (device->fingerprint);
-			entry.fields = 0;
+			shearwater_petrel_fill_dive_entry (&entry, data + offset, sizeof (device->fingerprint));
 			if (!abstract->dive_filter (&entry, abstract->dive_filter_userdata)) {
 				offset += RECORD_SIZE;
 				continue;
